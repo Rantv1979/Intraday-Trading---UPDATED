@@ -6582,11 +6582,14 @@ def render_option_chain_tab(kite_mgr):
     shown = chain_all[(chain_all["strike"] >= atm - n_show * cfg["step"]) & (chain_all["strike"] <= atm + n_show * cfg["step"])]
 
     # ---- banner and cards
-    cls = {"BULLISH": "oc-bull", "BEARISH": "oc-bear"}.get(view["direction"], "oc-flat")
-    arrow = {"BULLISH": "▲ ", "BEARISH": "▼ "}.get(view["direction"], "◆ ")
+    conflict = bool(view.get("conflict"))
+    cls = "oc-flat" if conflict else {"BULLISH": "oc-bull", "BEARISH": "oc-bear"}.get(view["direction"], "oc-flat")
+    arrow = "◆ " if conflict else {"BULLISH": "▲ ", "BEARISH": "▼ "}.get(view["direction"], "◆ ")
+    head = (f"MIXED · OI leans {view['direction'].lower()}, but {view.get('conflict_why') or 'other evidence'} disagree{'s' if ',' not in (view.get('conflict_why') or ',') else ''}"
+            if conflict else view["direction"])
     score_txt = "n/a" if view["score"] is None else f"{view['score']:+.2f}"
     st.markdown(
-        f"<div class='oc-banner {cls}'><div><div class='oc-dir'>{arrow}{view['direction']}</div>"
+        f"<div class='oc-banner {cls}'><div><div class='oc-dir'{' style=\"font-size:22px\"' if conflict else ''}>{arrow}{html.escape(head)}</div>"
         f"<div class='oc-sub'>OI strength: <b>{view['strength']}</b> · basis: {view['basis']} · score {score_txt}<br>"
         f"Evidence: <b>{view['evidence_quality']}</b> ({view['score_contracts_used']} contracts scored) · "
         f"quote data: <b>{view['data_quality']['status']}</b> ({view['data_quality'].get('scope', '')})</div></div>"
