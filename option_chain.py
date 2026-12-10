@@ -931,6 +931,12 @@ def analyze(chain, spot, spot_change_pct, atm, step, full_chain=None):
         votes.append(1 if spot_change_pct >= 0.15 else -1 if spot_change_pct <= -0.15 else 0)
     lead = 1 if direction == "BULLISH" else -1 if direction == "BEARISH" else 0
     agree = sum(1 for v in votes if lead and v == lead)
+    against = sum(1 for v in votes if lead and v == -lead)
+    why_against = []
+    if lead and p is not None and (p <= 0.9 if lead > 0 else p >= 1.1):
+        why_against.append(f"PCR {p:.2f}")
+    if lead and spot_change_pct is not None and (spot_change_pct <= -0.15 if lead > 0 else spot_change_pct >= 0.15):
+        why_against.append(f"index {spot_change_pct:+.2f}% today")
     strength = "n/a" if not lead else "Strong" if agree >= 3 else "Moderate" if agree == 2 else "Weak"
     quality = data_quality_report(chain, atm=atm, step=step)
     used_count = int(int_n if int_score is not None else day_n)
@@ -958,6 +964,7 @@ def analyze(chain, spot, spot_change_pct, atm, step, full_chain=None):
         if wall is not None:
             ideas.append(_leg("SHORT CE", wall, "Call-writing at the highest-OI resistance wall (needs margin; risk is open-ended)"))
     return {"direction": direction, "strength": strength, "score": score, "basis": basis,
+            "conflict": bool(lead and against > agree), "conflict_why": ", ".join(why_against),
             "day_score": day_score, "intraday_score": int_score, "pcr": p, "max_pain": mp,
             "support": sup, "resistance": res, "major_support": major_sup, "major_resistance": major_res, "ideas": ideas,
             "oi_total_ce": float(metric_chain.loc[metric_chain["type"] == "CE", "oi"].fillna(0).sum()),
