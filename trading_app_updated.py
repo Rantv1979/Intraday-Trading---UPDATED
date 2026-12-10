@@ -5744,15 +5744,32 @@ def _render_market_context(state, now_ist):
             st.markdown(term_panel("Sector heat", term_table(["Sector", ">LTP", ">Day", ">Vs open", "Status"], srows),
                                    f"{pick} follows {sv['n']} sector(s): {sv['up']} bullish, {sv['dn']} bearish"), unsafe_allow_html=True)
         st.markdown("##### 📎 OPTION_ANALYSIS workbook")
+        g1, g2 = st.columns([3, 1])
+        gurl = g1.text_input("…or paste the Google Sheet link (sheet must be shared: Anyone with the link can view)", key="ctx_gurl",
+                             placeholder="https://docs.google.com/spreadsheets/d/…/edit")
+        g2.write("")
+        if g2.button("Load from Google Sheet", key="ctx_gload", disabled=not gurl.strip()):
+            try:
+                m_ = _re.search(r"/spreadsheets/d/([A-Za-z0-9_-]+)", gurl)
+                if not m_:
+                    raise ValueError("that does not look like a Google Sheets link")
+                rsp = requests.get(f"https://docs.google.com/spreadsheets/d/{m_.group(1)}/export?format=xlsx", timeout=25)
+                if rsp.status_code != 200 or rsp.content[:2] != b"PK":
+                    raise ValueError("Google did not send the file (HTTP %s). Share the sheet as 'Anyone with the link: Viewer' and try again" % rsp.status_code)
+                st.session_state["ctx_sheet"] = mc.parse_option_analysis(_io.BytesIO(rsp.content))
+                st.session_state["ctx_sheet_src"] = f"Google Sheet, fetched {now_ist:%H:%M:%S}"
+            except Exception as e:
+                st.error(f"Could not load the Google Sheet: {e}")
         up = st.file_uploader("Upload your OPTION_ANALYSIS .xlsx (a snapshot: Google Sheets saves its formulas as fixed numbers)", type=["xlsx"], key="ctx_file")
         if up is not None:
             try:
                 st.session_state["ctx_sheet"] = mc.parse_option_analysis(_io.BytesIO(up.getvalue()))
+                st.session_state["ctx_sheet_src"] = "uploaded file"
             except Exception as e:
                 st.error(f"Could not read the workbook: {e}")
         sh = st.session_state.get("ctx_sheet")
         if sh:
-            st.caption(f"Workbook snapshot: {sh.get('date')} {sh.get('time')} · VIX {sh['vix'].get('ltp')} · "
+            st.caption(f"Workbook snapshot ({st.session_state.get('ctx_sheet_src', 'uploaded file')}): {sh.get('date')} {sh.get('time')} · VIX {sh['vix'].get('ltp')} · "
                        "levels are compared with live prices" + (" (this sheet is NOT from today, so levels are shown but not judged)" if sh.get("date") and sh["date"] != now_ist.date() else "") + ". They are information only and are NOT fed to the scanner "
                        "(the sheet's pivots mix today's running high/low with yesterday's close, and its buy/sell offsets have no stated logic).")
             crows = []
@@ -5764,11 +5781,15 @@ def _render_market_context(state, now_ist):
                     if not trig:
                         continue
                     dist = (live - trig) if live else None
-                    stale = bool(sh.get("date")) and sh["date"] != now_ist.date()
+                    # the sheet's own date cell is a live NOW(), so also compare the sheet's price with the live price: a snapshot whose
+                    # price is more than 0.25% away from the market is old, whatever date it shows
+                    sheet_px = d.get("ltp")
+                    off = abs(live / sheet_px - 1) * 100 if live and sheet_px else 0.0
+                    stale = (bool(sh.get("date")) and sh["date"] != now_ist.date()) or off > 0.25
                     hit = live is not None and not stale and ((live >= trig) if side == "buy" else (live <= trig))
                     crows.append([name, "BUY above" if side == "buy" else "SELL below", f"{trig:,.2f}", f"{lv['sl']:,.2f}" if lv.get("sl") else "n/a",
                                   f"{lv['targets'].get('T1', 0):,.2f}" if lv.get("targets") else "-", f"{live:,.2f}" if live else "-",
-                                  f"{dist:+,.0f}" if dist is not None else "-", ("old sheet", "warn") if stale else ("TRIGGERED", "up") if hit else ("waiting", "mute")])
+                                  f"{dist:+,.0f}" if dist is not None else "-", (f"old sheet ({off:.1f}% off live)" if off > 0.25 else "old sheet", "warn") if stale else ("TRIGGERED", "up") if hit else ("waiting", "mute")])
             st.markdown(term_panel("Workbook triggers vs live price", term_table(
                 ["Index", "Trigger", ">Level", ">Stop-loss", ">T1", ">Live", ">Distance", "State"], crows, empty="No triggers in the workbook.")),
                 unsafe_allow_html=True)
