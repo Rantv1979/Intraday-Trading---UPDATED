@@ -462,6 +462,13 @@ HIGH_ACCURACY_STRATEGIES = {
 st.markdown("""
 <style>
     .block-container { padding-top: 3rem; }
+    /* readable text on the light page, whatever theme the browser / Streamlit Cloud applies */
+    [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p, [data-testid="stWidgetLabel"] p,
+    [data-testid="stFileUploader"] label, [data-testid="stFileUploader"] small, [data-testid="stFileUploaderFile"] { color: #334155 !important; }
+    [data-testid="stAlert"] { background: #fff4d6 !important; border: 1px solid #e8c874; }
+    [data-testid="stAlert"] p, [data-testid="stAlert"] div { color: #5b3a00 !important; }
+    [data-testid="stFileUploaderDropzone"] { background: #ffffff !important; border: 1px dashed #9fb3cc; }
+    [data-testid="stDataFrame"] { border: 1px solid #d5deea; border-radius: 6px; }
     .stTabs [data-baseweb="tab"] { font-weight: 600; }
     .metric-card, .auto-exec-active, .auto-exec-inactive, .alert-success, .alert-warning, .alert-danger,
     .midcap-signal, .dependencies-warning, .trade-buy, .trade-sell {
@@ -5746,7 +5753,7 @@ def _render_market_context(state, now_ist):
         sh = st.session_state.get("ctx_sheet")
         if sh:
             st.caption(f"Workbook snapshot: {sh.get('date')} {sh.get('time')} · VIX {sh['vix'].get('ltp')} · "
-                       "levels are compared with live prices. They are information only and are NOT fed to the scanner "
+                       "levels are compared with live prices" + (" (this sheet is NOT from today, so levels are shown but not judged)" if sh.get("date") and sh["date"] != now_ist.date() else "") + ". They are information only and are NOT fed to the scanner "
                        "(the sheet's pivots mix today's running high/low with yesterday's close, and its buy/sell offsets have no stated logic).")
             crows = []
             for name, d in sh["indices"].items():
@@ -5757,10 +5764,11 @@ def _render_market_context(state, now_ist):
                     if not trig:
                         continue
                     dist = (live - trig) if live else None
-                    hit = live is not None and ((live >= trig) if side == "buy" else (live <= trig))
+                    stale = bool(sh.get("date")) and sh["date"] != now_ist.date()
+                    hit = live is not None and not stale and ((live >= trig) if side == "buy" else (live <= trig))
                     crows.append([name, "BUY above" if side == "buy" else "SELL below", f"{trig:,.2f}", f"{lv['sl']:,.2f}" if lv.get("sl") else "n/a",
                                   f"{lv['targets'].get('T1', 0):,.2f}" if lv.get("targets") else "-", f"{live:,.2f}" if live else "-",
-                                  f"{dist:+,.0f}" if dist is not None else "-", ("TRIGGERED", "up") if hit else ("waiting", "mute")])
+                                  f"{dist:+,.0f}" if dist is not None else "-", ("old sheet", "warn") if stale else ("TRIGGERED", "up") if hit else ("waiting", "mute")])
             st.markdown(term_panel("Workbook triggers vs live price", term_table(
                 ["Index", "Trigger", ">Level", ">Stop-loss", ">T1", ">Live", ">Distance", "State"], crows, empty="No triggers in the workbook.")),
                 unsafe_allow_html=True)
