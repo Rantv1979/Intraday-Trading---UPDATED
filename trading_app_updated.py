@@ -50,6 +50,7 @@ try:
 except Exception:                 # the app still runs without it
     js = None
 import io as _io
+import live_feed as lf        # background Kite quote poller (read-only) behind the Live Market tab
 import market_context as mc   # VIX-implied ranges, Fibonacci pivots, sector heat, OPTION_ANALYSIS workbook import
 import hedge as hg             # index-option hedge structures and calendar spread
 
@@ -6702,7 +6703,132 @@ def initialize_application():
         st.error(f"Application initialization failed: {str(e)}")
         st.code(traceback.format_exc())
         return None, None
+# ======================================================================================================
+# Live Market tab: indices + the best valid stock signals, refreshed every few seconds from a background Kite feed
+# ======================================================================================================
+@st.cache_resource(show_spinner=False)
+def _live_feed_for(_kite, token_tag):
+    """One feed per Kite session (a new login gives a new token_tag and so a new feed). The old one stops itself when idle."""
+    return lf.LiveFeed(_kite)
 
+
+def _signal_live_status(action, entry, stop, target, ltp):
+    """(label, tone, move in R) for a signal against the live price."""
+    risk = abs(entry - stop)
+    if not (ltp and risk > 0):
+        return ("no live price", "mute"), None
+    r_now = ((ltp - entry) if action == "BUY" else (entry - ltp)) / risk
+    if (action == "BUY" and ltp <= stop) or (action == "SELL" and ltp >= stop):
+        return ("stop level touched", "dn"), r_now
+    if (action == "BUY" and ltp >= target) or (action == "SELL" and ltp <= target):
+        return ("target reached", "up"), r_now
+    if r_now > MAX_SIGNAL_DRIFT_R:
+        return (f"price ran {r_now:.1f}R past entry: do not chase", "warn"), r_now
+    if r_now < -0.5:
+        return (f"{abs(r_now):.1f}R against entry", "warn"), r_now
+    return ("in entry zone", "up"), r_now
+
+
+def _render_live_market(kite_mgr, trader):
+    st.markdown(OC_CSS, unsafe_allow_html=True)
+    if not (kite_mgr.is_authenticated and kite_mgr.kite is not None):
+        st.info("Log in to Kite Connect in the sidebar: this tab shows live Kite prices.")
+        return
+    state = _oc_state()
+    ctx = state.get("ctx") or {}
+    last = st.session_state.get("last_scan") or {}
+    sigs = [x for x in (last.get("signals") or []) if (x.get("grade") or "") in ("A", "B")]
+    sigs = sorted(sigs, key=lambda x: (x.get("score", 0), x.get("confidence", 0)), reverse=True)[:5]
+    held = [sym for sym, p in getattr(trader, "positions", {}).items() if p.get("status") == "OPEN"]
+    sk = lambda sym: "NSE:" + str(sym).replace(".NS", "")
+    keys = [c["spot_key"] for c in oc.INDEX_CONFIG.values()] + [oc.VIX_KEY] + [sk(x["symbol"]) for x in sigs] + [sk(h) for h in held]
+    feed = _live_feed_for(kite_mgr.kite, str(kite_mgr.access_token)[-6:])
+    feed.want(keys)
+
+    top = st.columns([1.2, 1.3, 2.5])
+    every = top[0].selectbox("Live refresh", ["2 s", "3 s", "5 s", "10 s", "Off"], index=1, key="lm_every",
+                             help="How often this tab redraws. Prices come from a background Kite poll every 2 s.")
+    basis = top[1].radio("Range basis", list(mc.PERIODS_PER_YEAR), horizontal=True, key="lm_basis")
+    sec = None if every == "Off" else float(every.split()[0])
+
+    def body():
+        snap = feed.snapshot()
+        age = feed.age()
+        if age is None:
+            tone = "waiting for the first Kite quote"
+        else:
+            tone = f"last Kite quote {age:.0f}s ago" + ("" if age < 8 else "  (STALE)")
+        if feed.last_error:
+            tone += f" · feed error: {feed.last_error}"
+        st.caption(f"📡 {now_indian():%H:%M:%S} IST · {tone} · {feed.calls} polls, {feed.errors} errors · scanning and trading logic are unchanged and still run on the normal page cycle")
+        vix_live = (snap.get(oc.VIX_KEY) or {}).get("ltp") or (state.get("vix") or {}).get("ltp")
+        book = state.get("book")
+        rows, rng_rows = [], []
+        for index, cfg in oc.INDEX_CONFIG.items():
+            q = snap.get(cfg["spot_key"]) or {}
+            r = (state.get("scan") or {}).get(index) or {}
+            ltp = q.get("ltp") or r.get("spot")
+            if not ltp:
+                rows.append([index] + ["-"] * 9)
+                continue
+            chg = (ltp / q["prev_close"] - 1) * 100 if q.get("prev_close") else r.get("change_pct")
+            o = (ctx.get("opens") or {}).get(index) or {}
+            day = next((x for x in mc.range_table(ltp, o, vix_live) if x["Period"] == "Day"), None) if (o and vix_live) else None
+            piv = o.get("pivots") or {}
+            above = min([(v, k) for k, v in piv.items() if v > ltp] or [(None, "")])
+            below = max([(v, k) for k, v in piv.items() if v < ltp] or [(None, "")])
+            view, mom = r.get("view") or {}, r.get("mom") or {}
+            oi = "-" if not view else ("MIXED" if view.get("conflict") else view.get("direction", "-")) + f" ({view.get('strength', '')})"
+            n_open = len(book.open_calls(index)) if book is not None else 0
+            rows.append([
+                index, f"{ltp:,.2f}", (f"{chg:+.2f}%", "up" if chg > 0 else "dn" if chg < 0 else "") if chg is not None else "-",
+                f"{day['Lower']:,.0f} – {day['Upper']:,.0f}" if day else "-",
+                (f"{day['Used %']:.0f}%", "dn" if day["Used %"] >= 80 else "warn" if day["Used %"] >= 50 else "up") if day else "-",
+                f"{below[1]} {below[0]:,.0f}" if below[0] else "-", f"{above[1]} {above[0]:,.0f}" if above[0] else "-",
+                (oi, "up" if oi.startswith("BULL") else "dn" if oi.startswith("BEAR") else "mute"),
+                (mom.get("direction", "-"), "up" if mom.get("direction") == "BULLISH" else "dn" if mom.get("direction") == "BEARISH" else "mute"),
+                (f"{n_open} open", "up") if n_open else "-"])
+            for x in mc.range_table(ltp, o, vix_live) if (o and vix_live) else []:
+                if x["Period"] == basis:
+                    rng_rows.append([index, f"{x['Open']:,.0f}", f"±{x['Expected move']:,.0f}", f"{x['Lower']:,.0f}", f"{x['Upper']:,.0f}",
+                                     (f"{x['Used %']:.0f}%", "dn" if x["Used %"] >= 80 else "warn" if x["Used %"] >= 50 else "up"),
+                                     f"{x['Left to upper']:,.0f}", f"{x['Left to lower']:,.0f}"])
+        st.markdown(term_panel("Indices · live", term_table(
+            ["Index", ">LTP", ">Day %", ">Day range (VIX)", ">Used", "Support (pivot)", "Resistance (pivot)", "OI view", "Momentum", "Calls"], rows),
+            f"India VIX {vix_live:.2f}" if vix_live else "India VIX n/a"), unsafe_allow_html=True)
+        if rng_rows:
+            st.markdown(term_panel(f"Expected {basis.lower()} range · VIX-implied", term_table(
+                ["Index", ">Open", ">Move", ">Lower", ">Upper", ">Used", ">Left up", ">Left down"], rng_rows),
+                "today's VIX; the scanner uses the Day range"), unsafe_allow_html=True)
+        srows = []
+        for x in sigs:
+            ltp = (snap.get(sk(x["symbol"])) or {}).get("ltp")
+            entry, stop, target = float(x["entry"]), float(x["stop_loss"]), float(x["target"])
+            (label, ltone), r_now = _signal_live_status(x["action"], entry, stop, target, ltp)
+            srows.append([x["symbol"].replace(".NS", ""), (x["action"], "up" if x["action"] == "BUY" else "dn"), x.get("grade") or "-",
+                          str(x.get("strategy_name", x.get("strategy", ""))), f"{entry:,.2f}", f"{ltp:,.2f}" if ltp else "-",
+                          (f"{r_now:+.2f}R", "up" if r_now > 0 else "dn" if r_now < 0 else "") if r_now is not None else "-",
+                          f"{stop:,.2f}", f"{target:,.2f}", (label, ltone)])
+        st.markdown(term_panel("Top valid stock signals (grade A / B) · live", term_table(
+            ["Stock", "Side", "Grade", "Strategy", ">Entry", ">Live", ">Move", ">Stop", ">Target", "Status"], srows,
+            empty="No grade A/B signal in the last completed scan. They appear here as soon as a scan finds one."),
+            f"last full scan {last.get('time', 'not yet')}"), unsafe_allow_html=True)
+        if held:
+            prow = []
+            for h in held:
+                p = trader.positions[h]
+                ltp = (snap.get(sk(h)) or {}).get("ltp")
+                pnl = ((ltp - p["entry_price"]) if p["action"] == "BUY" else (p["entry_price"] - ltp)) * p["quantity"] if ltp else None
+                prow.append([h.replace(".NS", ""), (p["action"], "up" if p["action"] == "BUY" else "dn"), f"{p['entry_price']:,.2f}",
+                             f"{ltp:,.2f}" if ltp else "-", f"{p.get('stop_loss', 0):,.2f}", f"{p.get('target', 0):,.2f}",
+                             (f"{pnl:+,.0f}", "up" if pnl > 0 else "dn" if pnl < 0 else "") if pnl is not None else "-"])
+            st.markdown(term_panel("Open paper positions · live P&L (display only: exits are managed on closed 5-minute bars)", term_table(
+                ["Stock", "Side", ">Entry", ">Live", ">Stop", ">Target", ">P&L"], prow)), unsafe_allow_html=True)
+
+    st.fragment(run_every=sec)(body)()
+
+
+# ======================================================================================================
 # MAIN APPLICATION
 if __name__ == "__main__":
     try:
@@ -6840,6 +6966,7 @@ if __name__ == "__main__":
             "📋 Trade History",
             "🔍 Backtest Gate",
             "📉 RSI Extreme",
+            "📡 Live Market",
         ])
     
         # Tab 1: Dashboard
@@ -7478,6 +7605,13 @@ if __name__ == "__main__":
         except Exception as _tab_e:
             with tabs[2]:
                 st.error(f"Error rendering 'Option Chain' tab: {_tab_e}")
+                st.code(traceback.format_exc())
+        try:
+            with tabs[7]:
+                _render_live_market(kite_mgr, trader)
+        except Exception as _tab_e:
+            with tabs[7]:
+                st.error(f"Error rendering 'Live Market' tab: {_tab_e}")
                 st.code(traceback.format_exc())
     except Exception as e:
         st.error(f"Application error: {str(e)}")
