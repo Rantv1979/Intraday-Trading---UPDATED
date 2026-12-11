@@ -15,7 +15,7 @@ class LiveFeed:
     def __init__(self, kite, poll_s=POLL_S, clock=time.time, sleep=time.sleep):
         self.kite, self.poll_s, self._clock, self._sleep = kite, poll_s, clock, sleep
         self._lock = threading.Lock()
-        self._keys, self._data = set(), {}
+        self._wants, self._data = {}, {}
         self._touched = clock()
         self.last_ok = 0.0
         self.last_error = ""
@@ -25,12 +25,17 @@ class LiveFeed:
         self._stop = False
 
     # --- called from the page -------------------------------------------------------------------------------
-    def want(self, keys):
-        """Declare which instruments the page needs ('NSE:NIFTY 50', 'NSE:RELIANCE', ...). Starts the thread if needed."""
+    def want(self, keys, owner="default"):
+        """Declare which instruments a part of the page needs ('NSE:NIFTY 50', 'NSE:RELIANCE', ...). Each owner (tab) has its own list and the
+        feed polls the union, so two tabs never overwrite each other. Starts the thread if needed."""
         with self._lock:
-            self._keys = set(list(dict.fromkeys(keys))[:MAX_KEYS])
+            self._wants[owner] = set(keys)
             self._touched = self._clock()
         self.start()
+
+    @property
+    def _keys(self):
+        return set(list(sorted(set().union(*self._wants.values())))[:MAX_KEYS]) if self._wants else set()
 
     def start(self):
         if self._thread is not None and self._thread.is_alive():
