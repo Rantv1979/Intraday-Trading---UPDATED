@@ -463,6 +463,9 @@ HIGH_ACCURACY_STRATEGIES = {
 st.markdown("""
 <style>
     .block-container { padding-top: 3rem; }
+    /* Streamlit greys out (opacity .33) every element that has not been redrawn yet while a run is in progress. The scans make each run
+       take many seconds, so the whole page looked faded most of the time. Keep it fully visible; the "Running" badge still shows activity. */
+    [data-stale="true"], .stale-element, [data-testid="stale-element"] { opacity: 1 !important; transition: none !important; }
     /* readable text on the light page, whatever theme the browser / Streamlit Cloud applies */
     [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p, [data-testid="stWidgetLabel"] p,
     [data-testid="stFileUploader"] label, [data-testid="stFileUploader"] small, [data-testid="stFileUploaderFile"] { color: #334155 !important; }
