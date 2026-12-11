@@ -50,6 +50,7 @@ try:
 except Exception:                 # the app still runs without it
     js = None
 import io as _io
+import premarket as pmk       # NSE pre-open (SECURITIES IN F&O) movers
 import live_feed as lf        # background Kite quote poller (read-only) behind the Live Market tab
 import market_context as mc   # VIX-implied ranges, Fibonacci pivots, sector heat, OPTION_ANALYSIS workbook import
 import hedge as hg             # index-option hedge structures and calendar spread
@@ -6746,7 +6747,7 @@ def _render_live_market(kite_mgr, trader):
     sk = lambda sym: "NSE:" + str(sym).replace(".NS", "")
     keys = [c["spot_key"] for c in oc.INDEX_CONFIG.values()] + [oc.VIX_KEY] + [sk(x["symbol"]) for x in sigs] + [sk(h) for h in held]
     feed = _live_feed_for(kite_mgr.kite, str(kite_mgr.access_token)[-6:])
-    feed.want(keys)
+    feed.want(keys, owner="live")
 
     top = st.columns([1.2, 1.3, 2.5])
     every = top[0].selectbox("Live refresh", ["2 s", "3 s", "5 s", "10 s", "Off"], index=1, key="lm_every",
@@ -6829,6 +6830,144 @@ def _render_live_market(kite_mgr, trader):
                 ["Stock", "Side", ">Entry", ">Live", ">Stop", ">Target", ">P&L"], prow)), unsafe_allow_html=True)
 
     st.fragment(run_every=sec)(body)()
+
+
+# ======================================================================================================
+# Pre-Market tab: NSE pre-open "SECURITIES IN F&O", stocks gapping 1.25% - 1.5% up or down at the 9:08 equilibrium price
+# ======================================================================================================
+PM_FETCH_AFTER = dt_time(9, 8, 20)       # the equilibrium price is fixed at 9:08; wait a few seconds so NSE has published it
+PM_RETRY_S = 25
+
+
+def _pm_snapshot_set(df, meta, source):
+    st.session_state["pm_snap"] = {"df": df, "meta": meta or {}, "source": source, "at": now_indian(), "day": str(now_indian().date())}
+    try:
+        pmk.save_snapshot(df, meta, _DATA_DIR, str(now_indian().date()))
+    except Exception:
+        pass
+
+
+def _render_premarket(kite_mgr):
+    st.markdown(OC_CSS, unsafe_allow_html=True)
+    ss, now = st.session_state, now_indian()
+    today = str(now.date())
+    if "pm_snap" not in ss or ss["pm_snap"].get("day") != today:
+        df0, m0 = pmk.load_snapshot(_DATA_DIR, today)                      # survives a restart of the app the same day
+        ss.pop("pm_snap", None)
+        if df0 is not None:
+            ss["pm_snap"] = {"df": df0, "meta": m0, "source": "saved earlier today", "at": None, "day": today}
+
+    c = st.columns([1, 1, 1.3, 1.3, 1.6])
+    lo = c[0].number_input("Move from %", 0.25, 5.0, pmk.BAND_LO, 0.05, key="pm_lo", help="Absolute % change of the pre-open price vs yesterday's close")
+    hi = c[1].number_input("to %", 0.25, 10.0, pmk.BAND_HI, 0.05, key="pm_hi")
+    auto = c[2].toggle("Auto-fetch at 9:08", value=True, key="pm_auto", help="From 9:08:20 IST the tab reads NSE once by itself (and retries every 25 s until it works)")
+    force = c[3].button("Fetch from NSE now", key="pm_fetch")
+    up_csv = c[4].file_uploader("or NSE 'Download CSV'", type=["csv"], key="pm_csv", label_visibility="collapsed")
+    err = ss.get("pm_err")
+
+    open_hours = now.weekday() < 5 and PM_FETCH_AFTER <= now.time() < dt_time(15, 30)
+    due = auto and open_hours and "pm_snap" not in ss and time.time() - ss.get("pm_try", 0) > PM_RETRY_S
+    if force or due:
+        ss["pm_try"] = time.time()
+        try:
+            df, meta = pmk.fetch_preopen("FO")
+            _pm_snapshot_set(df, meta, "NSE live")
+            ss.pop("pm_err", None)
+            err = None
+        except Exception as e:
+            ss["pm_err"] = err = str(e)
+    if up_csv is not None and ss.get("pm_csv_name") != (up_csv.name, up_csv.size):
+        try:
+            df, meta = pmk.parse_preopen_csv(_io.BytesIO(up_csv.getvalue()))
+            _pm_snapshot_set(df, meta, f"CSV: {up_csv.name}")
+            ss["pm_csv_name"] = (up_csv.name, up_csv.size)
+            ss.pop("pm_err", None)
+            err = None
+        except Exception as e:
+            err = f"CSV not understood: {e}"
+    days = pmk.saved_days(_DATA_DIR)
+    older = [d for d in days if d != today]
+    if older:
+        pick_day = st.selectbox("Earlier days (saved)", ["Today"] + older, key="pm_day")
+        if pick_day != "Today":
+            df_o, m_o = pmk.load_snapshot(_DATA_DIR, pick_day)
+            ss["_pm_view"] = {"df": df_o, "meta": m_o, "source": f"saved {pick_day}", "at": None, "day": pick_day}
+        else:
+            ss.pop("_pm_view", None)
+    else:
+        ss.pop("_pm_view", None)
+    snap = ss.get("_pm_view") or ss.get("pm_snap")
+
+    if err:
+        st.warning(err)
+    if not snap:
+        wait = "" if now.time() >= PM_FETCH_AFTER else f" It is {now:%H:%M} IST: the 9:08 price is not out yet."
+        st.info("No pre-open snapshot for today yet." + wait + " This tab reads NSE by itself from 9:08:20 IST while the app is open. "
+                "You can also press 'Fetch from NSE now' or upload the CSV from the NSE page. If NSE blocks this network "
+                "(common on cloud hosting) the CSV upload always works.")
+        return
+    df, meta = snap["df"], snap["meta"]
+    up, down = pmk.select_band(df, lo, hi)
+    out = pmk.outside_band(df, hi)
+    adv, dec, unc = meta.get("advances"), meta.get("declines"), meta.get("unchanged")
+    tone = ""
+    if adv is not None and dec is not None:
+        tone = f" · pre-open breadth: {adv} up / {dec} down / {unc} flat"
+    st.caption(f"Source: {snap['source']} · NSE time {meta.get('timestamp') or 'n/a'} · {len(df)} F&O stocks{tone}")
+    k = st.columns(4)
+    k[0].metric(f"Up {lo:g}–{hi:g}%", len(up))
+    k[1].metric(f"Down {lo:g}–{hi:g}%", len(down))
+    k[2].metric(f"Bigger than {hi:g}%", len(out))
+    k[3].metric("F&O stocks read", len(df))
+
+    connected = bool(kite_mgr.is_authenticated and kite_mgr.kite is not None)
+    sk = lambda sym: "NSE:" + str(sym)
+    feed = None
+    if connected:
+        feed = _live_feed_for(kite_mgr.kite, str(kite_mgr.access_token)[-6:])
+        feed.want([sk(x) for x in list(up.symbol) + list(down.symbol)], owner="premarket")
+
+    def tbl(title, d, side):
+        snapx = feed.snapshot() if feed else {}
+        rows = []
+        for _, r in d.iterrows():
+            q = snapx.get(sk(r.symbol)) or {}
+            ltp = q.get("ltp")
+            base = [r.symbol, f"{r.prev_close:,.2f}" if r.prev_close == r.prev_close and r.prev_close else "-",
+                    f"{r.price:,.2f}" if r.price == r.price and r.price else "-", (f"{r.pchange:+.2f}%", "up" if r.pchange > 0 else "dn"),
+                    f"{r.turnover:,.0f}" if r.turnover == r.turnover and r.turnover else "-"]
+            if connected:
+                if ltp and r.price == r.price and r.price:
+                    mv = (ltp / r.price - 1) * 100
+                    hold = (mv >= -0.25) if side == "up" else (mv <= 0.25)
+                    base += [f"{ltp:,.2f}", (f"{mv:+.2f}%", "up" if mv > 0 else "dn" if mv < 0 else ""), ("holding", "up") if hold else ("fading", "warn")]
+                else:
+                    base += ["-", "-", "-"]
+            rows.append(base)
+        head = ["Stock", ">Prev close", ">Pre-open price", ">Gap %", ">Turnover (NSE)"] + ([">Live", ">Since pre-open", "Gap"] if connected else [])
+        st.markdown(term_panel(title, term_table(head, rows, empty="None in this band."),
+                               "live columns update every few seconds" if connected else "log in to Kite for live columns"), unsafe_allow_html=True)
+
+    def body():
+        a, b = st.columns(2)
+        with a:
+            tbl(f"▲ Gap-up {lo:g}–{hi:g}%", up, "up")
+        with b:
+            tbl(f"▼ Gap-down {lo:g}–{hi:g}%", down, "down")
+
+    st.fragment(run_every=5 if connected else None)(body)()
+    picks = list(up.symbol) + list(down.symbol)
+    if picks:
+        st.caption("Symbols (copy into any watchlist):")
+        st.code(", ".join(picks), language=None)
+        st.download_button("Download picks (CSV)", pd.concat([up.assign(side="UP"), down.assign(side="DOWN")]).to_csv(index=False).encode(),
+                           file_name=f"premarket_picks_{snap['day']}.csv", mime="text/csv", key="pm_dl")
+    if len(out):
+        with st.expander(f"Bigger gaps (more than {hi:g}%): {len(out)} stocks, for information"):
+            st.dataframe(out.rename(columns={"symbol": "Stock", "prev_close": "Prev close", "price": "Pre-open price", "change": "Change",
+                                             "pchange": "Gap %", "qty": "Final qty", "turnover": "Turnover (NSE)"}), hide_index=True, use_container_width=True)
+    st.caption("A gap is only a filter for what to watch. Nothing here places an order, and the 1.25–1.5% band has not been back-tested. "
+               "Check the Signals tab / chart before using a name.")
 
 
 # ======================================================================================================
@@ -6970,6 +7109,7 @@ if __name__ == "__main__":
             "🔍 Backtest Gate",
             "📉 RSI Extreme",
             "📡 Live Market",
+            "🌅 Pre-Market",
         ])
     
         # Tab 1: Dashboard
@@ -7615,6 +7755,13 @@ if __name__ == "__main__":
         except Exception as _tab_e:
             with tabs[7]:
                 st.error(f"Error rendering 'Live Market' tab: {_tab_e}")
+                st.code(traceback.format_exc())
+        try:
+            with tabs[8]:
+                _render_premarket(kite_mgr)
+        except Exception as _tab_e:
+            with tabs[8]:
+                st.error(f"Error rendering 'Pre-Market' tab: {_tab_e}")
                 st.code(traceback.format_exc())
     except Exception as e:
         st.error(f"Application error: {str(e)}")
