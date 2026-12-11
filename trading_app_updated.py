@@ -6710,6 +6710,14 @@ def initialize_application():
 # ======================================================================================================
 # Live Market tab: indices + the best valid stock signals, refreshed every few seconds from a background Kite feed
 # ======================================================================================================
+def _feed_want(feed, keys, owner):
+    """Tell the live feed which prices a tab needs. Falls back to the old one-argument call if an older live_feed.py is still installed."""
+    try:
+        feed.want(keys, owner=owner)
+    except TypeError:
+        feed.want(keys)
+
+
 @st.cache_resource(show_spinner=False)
 def _live_feed_for(_kite, token_tag):
     """One feed per Kite session (a new login gives a new token_tag and so a new feed). The old one stops itself when idle."""
@@ -6747,7 +6755,7 @@ def _render_live_market(kite_mgr, trader):
     sk = lambda sym: "NSE:" + str(sym).replace(".NS", "")
     keys = [c["spot_key"] for c in oc.INDEX_CONFIG.values()] + [oc.VIX_KEY] + [sk(x["symbol"]) for x in sigs] + [sk(h) for h in held]
     feed = _live_feed_for(kite_mgr.kite, str(kite_mgr.access_token)[-6:])
-    feed.want(keys, owner="live")
+    _feed_want(feed, keys, "live")
 
     top = st.columns([1.2, 1.3, 2.5])
     every = top[0].selectbox("Live refresh", ["2 s", "3 s", "5 s", "10 s", "Off"], index=1, key="lm_every",
@@ -6925,7 +6933,7 @@ def _render_premarket(kite_mgr):
     feed = None
     if connected:
         feed = _live_feed_for(kite_mgr.kite, str(kite_mgr.access_token)[-6:])
-        feed.want([sk(x) for x in list(up.symbol) + list(down.symbol)], owner="premarket")
+        _feed_want(feed, [sk(x) for x in list(up.symbol) + list(down.symbol)], "premarket")
 
     def tbl(title, d, side):
         snapx = feed.snapshot() if feed else {}
