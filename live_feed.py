@@ -4,11 +4,12 @@ the latest prices in memory, so any tab can read a price that is at most a few s
 Why a thread: the Streamlit script is busy for several seconds at a time (scans), and a page can only redraw between runs. The
 thread keeps the numbers fresh regardless; the page just reads them. READ-ONLY: it only calls kite.quote(), never an order API.
 The thread stops by itself if nobody has asked for prices for IDLE_STOP_S seconds (browser closed), so it never polls for nothing."""
-import threading, time
+import collections, threading, time
 
 POLL_S = 2.0            # Kite allows ~1 quote call per second; staying at 2 s leaves room for the scanner's own calls
 IDLE_STOP_S = 90.0
 MAX_KEYS = 400
+HISTORY_LEN = 4000      # last ~2 hours of 2-second polls per instrument: enough to build 30-second bars for the first minutes after 9:15
 
 
 class LiveFeed:
@@ -16,6 +17,7 @@ class LiveFeed:
         self.kite, self.poll_s, self._clock, self._sleep = kite, poll_s, clock, sleep
         self._lock = threading.Lock()
         self._wants, self._data = {}, {}
+        self._hist = {}
         self._touched = clock()
         self.last_ok = 0.0
         self.last_error = ""
@@ -51,6 +53,11 @@ class LiveFeed:
         with self._lock:
             return {k: dict(v) for k, v in self._data.items()}
 
+    def points(self, key, since=0.0):
+        """[(epoch_seconds, ltp)] polled since `since` (oldest first); empty if the instrument was never polled."""
+        with self._lock:
+            return [(t, p) for t, p in self._hist.get(key, ()) if t >= since]
+
     def get(self, key):
         with self._lock:
             v = self._data.get(key)
@@ -78,6 +85,10 @@ class LiveFeed:
                     ohlc = v.get("ohlc") or {}
                     self._data[k] = {"ltp": float(lp), "prev_close": ohlc.get("close"), "open": ohlc.get("open"), "high": ohlc.get("high"),
                                      "low": ohlc.get("low"), "volume": v.get("volume"), "tick_time": v.get("last_trade_time"), "ts": now}
+                    h = self._hist.get(k)
+                    if h is None:
+                        h = self._hist[k] = collections.deque(maxlen=HISTORY_LEN)
+                    h.append((now, float(lp)))
                     n += 1
         self.last_ok, self.last_error = now, ""
         return n
