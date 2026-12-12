@@ -7096,7 +7096,7 @@ def _render_pm_paper_log(kite_mgr, now):
                 st.warning("The F&O stock list comes from a saved pre-open snapshot: open this tab once after 9:08 IST (or upload the NSE CSV) so a snapshot exists, then update the log.")
             else:
                 job = pms.StudyJob(kite_mgr.kite, fo, lambda sy: kite_mgr.get_instrument_token(sy), end,
-                                   {"lo": 1.25, "hi": 1.5, "near_pct": 0.25, "break_secs": 60, "break_on": "close"}, folder=os.path.join(_DATA_DIR, "paperlog_tmp"), days_back=8)
+                                   {"lo": 1.25, "hi": 1.5, "near_pct": 0.25, "break_secs": 60, "break_on": "close"}, folder=os.path.join(_DATA_DIR, "paperlog_tmp"), days_back=14)
                 kite_mgr.get_instrument_token(fo[0])                    # load the instrument list here, not inside the thread
                 ss["pm_logjob"] = job
                 job.start()
