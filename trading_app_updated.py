@@ -6989,13 +6989,15 @@ def _render_pm_study(kite_mgr, df, now):
         near = c[0].number_input("Near pivot level within %", 0.05, 2.0, 0.25, 0.05, key="pms_near", help="Any of P, R1, R2, R3, S1, S2, S3.")
         lo = c[1].number_input("Gap from %", 0.25, 5.0, pmk.BAND_LO, 0.05, key="pms_lo")
         hi = c[2].number_input("to %", 0.25, 10.0, pmk.BAND_HI, 0.05, key="pms_hi")
+        months = st.selectbox("History", [1, 2, 3, 6], index=1, format_func=lambda m: f"last {m} month" + ("s" if m > 1 else ""), key="pms_months",
+                              help="More months = more cases = a more believable answer, but the study takes longer (about 1 minute per month extra).")
         bsec = st.selectbox("Break within (1-minute candles)", [60, 120, 300, 600], format_func=lambda x: f"{x // 60} min", key="pms_bsec")
         job = st.session_state.get("pm_job")
         run = c[3].button("Run 30-day study", key="pms_run", disabled=bool(job and job.alive()))
         if run:
             syms = sorted(set(df["symbol"]))
             job = pms.StudyJob(kite_mgr.kite, syms, lambda sy: kite_mgr.get_instrument_token(sy), now.date(),
-                               {"lo": lo, "hi": hi, "near_pct": near, "break_secs": bsec, "break_on": "close"}, folder=_DATA_DIR)
+                               {"lo": lo, "hi": hi, "near_pct": near, "break_secs": bsec, "break_on": "close"}, folder=_DATA_DIR, days_back=int(months * 31))
             kite_mgr.get_instrument_token(syms[0])                     # load the instrument list once, here, not inside the thread
             st.session_state["pm_job"] = job
             job.start()
@@ -7032,6 +7034,16 @@ def _render_pm_study(kite_mgr, df, now):
                        "No costs or slippage are included. Break is judged on 1-minute candles here.")
             if res["rows"]:
                 dfr = pd.DataFrame(res["rows"])
+                nr = dfr[dfr["near"] == True]
+                if len(nr):
+                    g = nr.groupby(["side", "level"])["ret_open_close"].agg(n="count", win=lambda x: (x > 0).mean() * 100, avg="mean").reset_index()
+                    lines2 = [[r_.side, r_.level, f"{r_.n}", (f"{r_.win:.0f}%", "up" if r_.win >= 55 else "dn" if r_.win < 45 else "warn"),
+                               (f"{r_.avg:+.2f}%", "up" if r_.avg > 0 else "dn")] for r_ in g.itertuples()]
+                    st.markdown(term_panel("Near-level days by side and level · open → close in the bias direction", term_table(
+                        ["Gap", "Level", ">Days", ">Win %", ">Avg return"], lines2),
+                        "groups under ~20 days are noise"), unsafe_allow_html=True)
+                    nd = dfr["date"].nunique()
+                    st.caption(f"{len(dfr)} gap cases fall on {nd} different days: stocks gapping on the same day mostly move with the market, so independent evidence is closer to the number of days than of cases.")
                 st.dataframe(dfr, hide_index=True, use_container_width=True)
                 st.download_button("Download study events (CSV)", dfr.to_csv(index=False).encode(), file_name=f"premarket_study_{now.date()}.csv", mime="text/csv", key="pms_dl")
 
