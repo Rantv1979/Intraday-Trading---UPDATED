@@ -9,7 +9,7 @@ import pandas as pd
 
 FORWARD_FROM = "2026-12-14"          # rules frozen on 2026-12-12 (a Saturday): the first trading day after is the first forward day
 LOG_NAME = "premarket_paper_log.csv"
-COLS = ["date", "symbol", "side", "gap_pct", "open", "close", "level", "pivot", "near", "brk", "conf", "ret_open_close", "ret_after15", "logged_on"]
+COLS = ["date", "symbol", "side", "gap_pct", "open", "close", "level", "pivot", "near", "brk", "conf", "ret_open_close", "ret_after15", "tr_entry", "tr_sl", "tr_exit", "tr_reason", "tr_ret", "tr_r", "logged_on"]
 
 # name -> (description, test on a log row)
 RULES = {
@@ -17,8 +17,12 @@ RULES = {
                                        lambda r: r["side"] == "DOWN" and str(r["level"]).startswith("S") and bool(r["near"])),
     "B  Gap-up near R1-R3 -> SHORT": ("mirror image; the 6-month study showed it losing, tracked to confirm",
                                       lambda r: r["side"] == "UP" and str(r["level"]).startswith("R") and bool(r["near"])),
-    "C  Pivot-reversal confirmed": ("your original idea: near a level, broke it early, first 15-min candle confirmed; return = after the 15-min candle",
+    "C  Pivot-reversal confirmed": ("near a level, broke it early, first 15-min candle confirmed; return measured from the 15-min close to the day close",
                                     lambda r: bool(r["conf"])),
+    "E  YOUR RULE: enter at the break, stop = day high/low, exit at the 15-min close": (
+        "enter as soon as a 1-minute candle in the first minute closes through the nearest pivot level against the gap (gap-up SHORT, gap-down LONG); "
+        "stop-loss = the day's high (short) / low (long) at that moment; exit at the close of the 9:15-9:30 candle or at the stop",
+        lambda r: not pd.isna(r.get("tr_ret"))),
     "D  Every gap case (fade)": ("baseline: fade every 1.25-1.5% gap, open to close", lambda r: True),
 }
 
@@ -32,7 +36,7 @@ def load(folder):
     if not os.path.exists(p):
         return pd.DataFrame(columns=COLS)
     try:
-        return pd.read_csv(p)
+        return pd.read_csv(p).reindex(columns=COLS)
     except Exception:
         return pd.DataFrame(columns=COLS)
 
@@ -60,13 +64,14 @@ def append_rows(folder, rows, logged_on):
         return 0
     os.makedirs(folder, exist_ok=True)
     out = pd.concat([old, new], ignore_index=True) if len(old) else new
+    out = out.reindex(columns=COLS)
     out.to_csv(log_path(folder), index=False)
     return len(new)
 
 
 def rule_return(name, row):
     """The paper result of a rule for one row, in % (positive = rule made money), or None when the row has no result."""
-    v = row["ret_after15"] if name.startswith("C") else row["ret_open_close"]
+    v = row["ret_after15"] if name.startswith("C") else row.get("tr_ret") if name.startswith("E") else row["ret_open_close"]
     return None if pd.isna(v) else float(v)
 
 
