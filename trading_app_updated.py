@@ -39,7 +39,7 @@ from typing import Optional, Dict, List
 import requests
 import json
 import traceback
-from datetime import timedelta
+from datetime import timedelta, timezone
 import threading
 import backtest_gate as bg      # pre-trade backtest gate (pure maths, unit tested)
 import strategy_rules as sr     # one entry rule for live scan and backtest replay, signal grades (pure, unit tested)
@@ -50,6 +50,7 @@ try:
 except Exception:                 # the app still runs without it
     js = None
 import io as _io
+import premarket_study as pms  # pivot-reversal check + 30-day study for the pre-market gap stocks
 import premarket as pmk       # NSE pre-open (SECURITIES IN F&O) movers
 import live_feed as lf        # background Kite quote poller (read-only) behind the Live Market tab
 import market_context as mc   # VIX-implied ranges, Fibonacci pivots, sector heat, OPTION_ANALYSIS workbook import
@@ -6855,6 +6856,187 @@ def _pm_snapshot_set(df, meta, source):
         pass
 
 
+def _pm_daily(kite_mgr, sym, today):
+    """Last ~30 trading days of DAILY candles for one stock (cached for the day). The day's open = the 9:08 pre-open equilibrium price."""
+    cache = st.session_state.setdefault("pm_daily", {})
+    key = (str(today), sym)
+    if key not in cache:
+        tok = kite_mgr.get_instrument_token(sym)
+        rows = None
+        if tok:
+            time.sleep(0.36)                                   # Kite allows about 3 historical calls a second
+            rows = kite_mgr.kite.historical_data(tok, datetime.combine(today - timedelta(days=45), dt_time()),
+                                                 datetime.combine(today, dt_time(23, 59)), "day")
+        cache[key] = rows or None
+    return cache[key]
+
+
+def _pm_minute_bars(kite_mgr, sym, now, force=False):
+    """Today's 1-minute candles from 9:15 (re-read every 20 s until the 9:15-9:30 candle is complete, then frozen)."""
+    cache = st.session_state.setdefault("pm_bars", {})
+    key = (str(now.date()), sym)
+    hit = cache.get(key)
+    if hit and (hit["final"] or (time.time() - hit["ts"] < 20 and not force)):
+        return hit["bars"]
+    tok = kite_mgr.get_instrument_token(sym)
+    if not tok:
+        return []
+    time.sleep(0.36)
+    start = datetime.combine(now.date(), dt_time(9, 15))
+    bars = kite_mgr.kite.historical_data(tok, start, now.replace(tzinfo=None), "minute") or []
+    final = now.time() >= dt_time(9, 31) and any(pms._nts(b["date"]).time() >= dt_time(9, 29) for b in bars)
+    cache[key] = {"bars": bars, "ts": time.time(), "final": final}
+    return bars
+
+
+def _pm_pivot_rows(kite_mgr, picks, now, params, feed, force=False):
+    """One row per pick: pivots from yesterday's candle, today's open, pivot break and the first 15-minute candle, judged by premarket_study."""
+    rows = []
+    open_ist = datetime.combine(now.date(), dt_time(9, 14))
+    for pk in picks:
+        sym = pk["symbol"]
+        r = {"symbol": sym, "side": pk["side"], "gap": pk["gap"], "pre": pk["price"], "err": None}
+        try:
+            daily = _pm_daily(kite_mgr, sym, now.date())
+            if not daily:
+                raise RuntimeError("no daily candles")
+            drows = sorted(daily, key=lambda d: pms._nts(d["date"]))
+            prev = [d for d in drows if pms._nts(d["date"]).date() < now.date()]
+            if not prev:
+                raise RuntimeError("no previous day")
+            piv = pms.classic_pivots(prev[-1]["high"], prev[-1]["low"], prev[-1]["close"])
+            today_c = [d for d in drows if pms._nts(d["date"]).date() == now.date()]
+            bars = _pm_minute_bars(kite_mgr, sym, now, force) if now.time() >= dt_time(9, 15, 30) else []
+            day_open = (today_c[0]["open"] if today_c else None) or (bars[0]["open"] if bars else None) or pk["price"]
+            fine = None
+            if feed is not None:
+                ist_ep = lambda t: t.replace(tzinfo=timezone(timedelta(hours=5, minutes=30))).timestamp()
+                pts = feed.points("NSE:" + sym, since=ist_ep(open_ist))
+                if pts and pts[0][0] <= ist_ep(datetime.combine(now.date(), dt_time(9, 15, 12))) + 0.0:
+                    fine = pms.bars_from_ticks([(t, p) for t, p in pts if t >= ist_ep(datetime.combine(now.date(), dt_time(9, 15)))], 30) or None
+            res = pms.analyse_event(pk["side"], piv, day_open, bars, params, break_bars=fine)
+            r.update(res=res, piv=piv, day_open=day_open,
+                     open_diff=(day_open / pk["price"] - 1) * 100 if pk["price"] else None, n_daily=len(prev))
+        except Exception as e:
+            r["err"] = f"{type(e).__name__}: {str(e)[:90]}"
+        rows.append(r)
+    return rows
+
+
+def _render_pm_pivot_check(kite_mgr, up, down, now, snap_day):
+    st.markdown("##### 🔬 Pivot-reversal check · opened near pivot, broke it early, first 15-min candle reverses")
+    if not (kite_mgr.is_authenticated and kite_mgr.kite is not None):
+        st.info("Log in to Kite Connect: this check needs daily and 1-minute candles from Kite.")
+        return
+    if snap_day != str(now.date()):
+        st.caption("This check is for today's gap stocks only: pick today's snapshot above.")
+        return
+    c = st.columns([1.1, 1.1, 1.1, 1.2])
+    near = c[0].number_input("Near pivot within %", 0.05, 2.0, 0.25, 0.05, key="pm_near", help="|open - pivot| / pivot. A gap of 1.25-1.5% only opens near the pivot when yesterday's close was far from it, so this is rare; widen it to see more names.")
+    secs = c[1].selectbox("Break within", [30, 60, 120, 300], format_func=lambda x: f"{x} s", key="pm_break_secs",
+                          help="Live, 30-second bars are built from the app's 2-second price polls, and only if the app was open before 9:15. Otherwise 1-minute candles are used (Kite has no 30-second history).")
+    rule = c[2].selectbox("Break rule", ["close", "touch"], key="pm_break_rule", help="close: a bar must CLOSE beyond the pivot. touch: a wick through it is enough.")
+    go = c[3].button("Run check now", key="pm_check_go")
+    params = {"lo": 1.25, "hi": 1.5, "near_pct": near, "break_secs": secs, "break_on": rule}
+    picks = ([{"symbol": r.symbol, "side": "UP", "gap": r.pchange, "price": r.price} for r in up.itertuples()]
+             + [{"symbol": r.symbol, "side": "DOWN", "gap": r.pchange, "price": r.price} for r in down.itertuples()])
+    if not picks:
+        st.caption("No stock in the band, so nothing to check.")
+        return
+    feed = _live_feed_for(kite_mgr.kite, str(kite_mgr.access_token)[-6:])
+    window = now.weekday() < 5 and dt_time(9, 15) <= now.time() <= dt_time(9, 40)
+
+    def body():
+        n2 = now_indian()
+        rows = _pm_pivot_rows(kite_mgr, picks, n2, params, feed, force=go)
+        out = []
+        for r in rows:
+            if r["err"]:
+                out.append([r["symbol"], r["side"], f"{r['gap']:+.2f}%"] + ["-"] * 6 + [(r["err"], "warn")])
+                continue
+            x = r["res"]
+            c15 = x.get("c15")
+            v = x["verdict"]
+            tone = "up" if x["confirmed"] else "warn" if ("forming" in v or "waiting" in v) else "mute"
+            out.append([r["symbol"], (r["side"], "up" if r["side"] == "UP" else "dn"), f"{r['gap']:+.2f}%",
+                        f"{r['day_open']:,.2f}" + (f" ({r['open_diff']:+.2f}%)" if r["open_diff"] is not None and abs(r["open_diff"]) >= 0.05 else ""),
+                        f"{x['pivot']:,.2f}", (f"{x['open_vs_p_pct']:+.2f}%", "up" if x["near"] else "mute"),
+                        (x["break_time"].strftime("%H:%M:%S") + f" ({x['break_src']})") if x["break"] else "-",
+                        (f"{x['c15_pct']:+.2f}%" + ("" if x["c15_complete"] else " (forming)")) if c15 else "-",
+                        x["bias"] if x["confirmed"] else "-", (v, tone)])
+        st.markdown(term_panel("Today's pivot-reversal check", term_table(
+            ["Stock", "Side", ">Gap %", ">Day open (vs pre-open)", ">Pivot P", ">Open vs P", "Pivot break", ">15-min candle", "Bias", "Verdict"], out,
+            empty="No picks."), f"{n2:%H:%M:%S} IST · pivot = (H+L+C)/3 of the previous day"), unsafe_allow_html=True)
+        d = [r["open_diff"] for r in rows if not r["err"] and r.get("open_diff") is not None]
+        if d and n2.time() >= dt_time(9, 16):
+            st.caption(f"Daily open vs the 9:08 pre-open price: median difference {sorted(abs(x) for x in d)[len(d) // 2]:.2f}% over {len(d)} stocks "
+                       "(the NSE opening price is the pre-open equilibrium price, so this should be near zero).")
+
+    st.fragment(run_every=30 if window else None)(body)()
+    if not window and now.time() < dt_time(9, 15):
+        st.caption("The break and the 15-minute candle appear after 9:15 IST. Keep the app open from before 9:15 so 30-second bars can be recorded.")
+
+
+def _render_pm_study(kite_mgr, df, now):
+    with st.expander("📊 30-day study · how often did this pattern work? (all F&O stocks, last ~30 trading days)", expanded=False):
+        st.caption("Reads daily candles for every F&O stock, finds the days that gapped in your band, keeps those that opened near the pivot, then reads that day's "
+                   "1-minute candles for the pivot break and the first 15-minute candle. Result = what the stock did afterwards in the bias direction. "
+                   "Runs in the background (about 2-4 minutes) and is saved for today.")
+        if not (kite_mgr.is_authenticated and kite_mgr.kite is not None):
+            st.info("Log in to Kite Connect to run the study.")
+            return
+        c = st.columns([1.2, 1.2, 1.2, 1.4])
+        near = c[0].number_input("Near pivot within %", 0.05, 2.0, 0.25, 0.05, key="pms_near")
+        lo = c[1].number_input("Gap from %", 0.25, 5.0, pmk.BAND_LO, 0.05, key="pms_lo")
+        hi = c[2].number_input("to %", 0.25, 10.0, pmk.BAND_HI, 0.05, key="pms_hi")
+        job = st.session_state.get("pm_job")
+        run = c[3].button("Run 30-day study", key="pms_run", disabled=bool(job and job.alive()))
+        if run:
+            syms = sorted(set(df["symbol"]))
+            job = pms.StudyJob(kite_mgr.kite, syms, lambda sy: kite_mgr.get_instrument_token(sy), now.date(),
+                               {"lo": lo, "hi": hi, "near_pct": near, "break_secs": 60, "break_on": "close"}, folder=_DATA_DIR)
+            kite_mgr.get_instrument_token(syms[0])                     # load the instrument list once, here, not inside the thread
+            st.session_state["pm_job"] = job
+            job.start()
+
+        def body():
+            j = st.session_state.get("pm_job")
+            if j is not None and (j.alive() or not j.finished):
+                st.progress(min(1.0, j.done / j.total) if j.total else 0.0, text=f"{j.stage}: {j.done} / {j.total} · errors {j.errors}" + (f" · {j.last_error}" if j.last_error else ""))
+                if st.button("Stop", key="pms_stop"):
+                    j.cancel()
+                return
+            res = None
+            if j is not None and j.finished:
+                if j.stage == "failed":
+                    st.error(f"Study failed: {j.last_error}")
+                    return
+                res = {"rows": j.rows, "summary": j.summary, "errors": j.errors}
+            else:
+                res = pms.load_study(_DATA_DIR, str(now_indian().date()))
+            if not res:
+                st.caption("Not run yet today.")
+                return
+            sm = res["summary"]
+            lines = []
+            for stage, v in sm.items():
+                frm = "open → close" if stage in ("Gap band days", "...opened near pivot") else "15-min close → day close"
+                lines.append([stage, f"{v['n']}", f"{v['n_ret']}", (f"{v['win_pct']:.0f}%", "up" if (v["win_pct"] or 0) >= 55 else "dn" if (v["win_pct"] or 100) < 45 else "warn") if v["win_pct"] is not None else "-",
+                              (f"{v['avg_ret']:+.2f}%", "up" if v["avg_ret"] > 0 else "dn") if v["avg_ret"] is not None else "-", frm])
+            st.markdown(term_panel("Funnel · return in the bias direction (SHORT after a gap-up, LONG after a gap-down)", term_table(
+                ["Stage", ">Days", ">With data", ">Win %", ">Avg return", "Measured"], lines)), unsafe_allow_html=True)
+            small = sm["...15-min candle confirmed"]["n"] < 20
+            st.caption(("Few confirmed cases: treat the percentages as anecdotes, not evidence. " if small else "") +
+                       "Win % = share of days the stock moved further in the bias direction. Compare each stage with 'Gap band days': a filter only helps if its number is clearly better. "
+                       "No costs or slippage are included. Break is judged on 1-minute candles here.")
+            if res["rows"]:
+                dfr = pd.DataFrame(res["rows"])
+                st.dataframe(dfr, hide_index=True, use_container_width=True)
+                st.download_button("Download study events (CSV)", dfr.to_csv(index=False).encode(), file_name=f"premarket_study_{now.date()}.csv", mime="text/csv", key="pms_dl")
+
+        st.fragment(run_every=2 if (job and job.alive()) else None)(body)()
+
+
 def _render_premarket(kite_mgr):
     st.markdown(OC_CSS, unsafe_allow_html=True)
     ss, now = st.session_state, now_indian()
@@ -6974,6 +7156,8 @@ def _render_premarket(kite_mgr):
         with st.expander(f"Bigger gaps (more than {hi:g}%): {len(out)} stocks, for information"):
             st.dataframe(out.rename(columns={"symbol": "Stock", "prev_close": "Prev close", "price": "Pre-open price", "change": "Change",
                                              "pchange": "Gap %", "qty": "Final qty", "turnover": "Turnover (NSE)"}), hide_index=True, use_container_width=True)
+    _render_pm_pivot_check(kite_mgr, up, down, now, snap.get("day"))
+    _render_pm_study(kite_mgr, df, now)
     st.caption("A gap is only a filter for what to watch. Nothing here places an order, and the 1.25–1.5% band has not been back-tested. "
                "Check the Signals tab / chart before using a name.")
 
