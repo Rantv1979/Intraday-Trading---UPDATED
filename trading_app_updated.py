@@ -6909,7 +6909,7 @@ def _pm_pivot_rows(kite_mgr, picks, now, params, feed, force=False):
             bars = _pm_minute_bars(kite_mgr, sym, now, force) if now.time() >= dt_time(9, 15, 30) else []
             day_open = (today_c[0]["open"] if today_c else None) or (bars[0]["open"] if bars else None) or pk["price"]
             fine = None
-            if feed is not None:
+            if feed is not None and hasattr(feed, 'points'):
                 ist_ep = lambda t: t.replace(tzinfo=timezone(timedelta(hours=5, minutes=30))).timestamp()
                 pts = feed.points("NSE:" + sym, since=ist_ep(open_ist))
                 if pts and pts[0][0] <= ist_ep(datetime.combine(now.date(), dt_time(9, 15, 12))) + 0.0:
@@ -6932,7 +6932,7 @@ def _render_pm_pivot_check(kite_mgr, up, down, now, snap_day):
         st.caption("This check is for today's gap stocks only: pick today's snapshot above.")
         return
     c = st.columns([1.1, 1.1, 1.1, 1.2])
-    near = c[0].number_input("Near pivot within %", 0.05, 2.0, 0.25, 0.05, key="pm_near", help="|open - pivot| / pivot. A gap of 1.25-1.5% only opens near the pivot when yesterday's close was far from it, so this is rare; widen it to see more names.")
+    near = c[0].number_input("Near pivot level within %", 0.05, 2.0, 0.25, 0.05, key="pm_near", help="|open - level| / level, for any of P, R1-R3, S1-S3. A gap of 1.25-1.5% only opens near the pivot when yesterday's close was far from it, so this is rare; widen it to see more names.")
     secs = c[1].selectbox("Break within", [30, 60, 120, 300], format_func=lambda x: f"{x} s", key="pm_break_secs",
                           help="Live, 30-second bars are built from the app's 2-second price polls, and only if the app was open before 9:15. Otherwise 1-minute candles are used (Kite has no 30-second history).")
     rule = c[2].selectbox("Break rule", ["close", "touch"], key="pm_break_rule", help="close: a bar must CLOSE beyond the pivot. touch: a wick through it is enough.")
@@ -6960,13 +6960,13 @@ def _render_pm_pivot_check(kite_mgr, up, down, now, snap_day):
             tone = "up" if x["confirmed"] else "warn" if ("forming" in v or "waiting" in v) else "mute"
             out.append([r["symbol"], (r["side"], "up" if r["side"] == "UP" else "dn"), f"{r['gap']:+.2f}%",
                         f"{r['day_open']:,.2f}" + (f" ({r['open_diff']:+.2f}%)" if r["open_diff"] is not None and abs(r["open_diff"]) >= 0.05 else ""),
-                        f"{x['pivot']:,.2f}", (f"{x['open_vs_p_pct']:+.2f}%", "up" if x["near"] else "mute"),
+                        f"{x['level'] or x.get('nearest', '-')} {x['pivot']:,.2f}", (f"{x['open_vs_p_pct']:+.2f}%", "up" if x["near"] else "mute"),
                         (x["break_time"].strftime("%H:%M:%S") + f" ({x['break_src']})") if x["break"] else "-",
                         (f"{x['c15_pct']:+.2f}%" + ("" if x["c15_complete"] else " (forming)")) if c15 else "-",
                         x["bias"] if x["confirmed"] else "-", (v, tone)])
         st.markdown(term_panel("Today's pivot-reversal check", term_table(
-            ["Stock", "Side", ">Gap %", ">Day open (vs pre-open)", ">Pivot P", ">Open vs P", "Pivot break", ">15-min candle", "Bias", "Verdict"], out,
-            empty="No picks."), f"{n2:%H:%M:%S} IST · pivot = (H+L+C)/3 of the previous day"), unsafe_allow_html=True)
+            ["Stock", "Side", ">Gap %", ">Day open (vs pre-open)", "Pivot level", ">Open vs level", "Pivot break", ">15-min candle", "Bias", "Verdict"], out,
+            empty="No picks."), f"{n2:%H:%M:%S} IST · levels = P, R1-R3, S1-S3 of the previous day; the one nearest the open is used"), unsafe_allow_html=True)
         d = [r["open_diff"] for r in rows if not r["err"] and r.get("open_diff") is not None]
         if d and n2.time() >= dt_time(9, 16):
             st.caption(f"Daily open vs the 9:08 pre-open price: median difference {sorted(abs(x) for x in d)[len(d) // 2]:.2f}% over {len(d)} stocks "
@@ -6986,15 +6986,16 @@ def _render_pm_study(kite_mgr, df, now):
             st.info("Log in to Kite Connect to run the study.")
             return
         c = st.columns([1.2, 1.2, 1.2, 1.4])
-        near = c[0].number_input("Near pivot within %", 0.05, 2.0, 0.25, 0.05, key="pms_near")
+        near = c[0].number_input("Near pivot level within %", 0.05, 2.0, 0.25, 0.05, key="pms_near", help="Any of P, R1, R2, R3, S1, S2, S3.")
         lo = c[1].number_input("Gap from %", 0.25, 5.0, pmk.BAND_LO, 0.05, key="pms_lo")
         hi = c[2].number_input("to %", 0.25, 10.0, pmk.BAND_HI, 0.05, key="pms_hi")
+        bsec = st.selectbox("Break within (1-minute candles)", [60, 120, 300, 600], format_func=lambda x: f"{x // 60} min", key="pms_bsec")
         job = st.session_state.get("pm_job")
         run = c[3].button("Run 30-day study", key="pms_run", disabled=bool(job and job.alive()))
         if run:
             syms = sorted(set(df["symbol"]))
             job = pms.StudyJob(kite_mgr.kite, syms, lambda sy: kite_mgr.get_instrument_token(sy), now.date(),
-                               {"lo": lo, "hi": hi, "near_pct": near, "break_secs": 60, "break_on": "close"}, folder=_DATA_DIR)
+                               {"lo": lo, "hi": hi, "near_pct": near, "break_secs": bsec, "break_on": "close"}, folder=_DATA_DIR)
             kite_mgr.get_instrument_token(syms[0])                     # load the instrument list once, here, not inside the thread
             st.session_state["pm_job"] = job
             job.start()
