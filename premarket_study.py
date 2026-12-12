@@ -142,6 +142,46 @@ def analyse_event(side, pivots, day_open, bars, p=None, break_bars=None, bar_sec
     return out
 
 
+def simulate_trade(side, level, day_open, bars, p=None):
+    """The trader's own rule, tested on 1-minute candles.
+    Gap UP -> SHORT, gap DOWN -> LONG. Enter as soon as a candle inside the break window CLOSES through the pivot level against the gap.
+    Stop-loss = the day's high so far (SHORT) / low so far (LONG) at that moment. Exit at the close of the 9:15-9:30 candle, or at the stop.
+    Returns None when there is no trade, else a dict (entry, sl, exit, reason, ret % (positive = profit), risk %, r multiple)."""
+    p = {**DEFAULTS, **(p or {})}
+    up = side == "UP"
+    if level is None or ((day_open < level) if up else (day_open > level)):
+        return None
+    bs = sorted([b for b in bars if _nts(b["date"]).time() >= OPEN_T], key=lambda b: _nts(b["date"]))
+    n_first = max(1, int(p["break_secs"] // 60))
+    k = None
+    for i, b in enumerate(bs[:n_first]):
+        if _nts(b["date"]).time() >= C15_END:
+            break
+        if (b["close"] < level) if up else (b["close"] > level):
+            k = i
+            break
+    if k is None:
+        return None
+    entry = bs[k]["close"]
+    sl = max([day_open] + [b["high"] for b in bs[:k + 1]]) if up else min([day_open] + [b["low"] for b in bs[:k + 1]])
+    risk = abs(sl - entry) / entry * 100
+    if risk <= 0:
+        return {"entry": entry, "sl": sl, "exit": entry, "reason": "no risk (entry at the extreme)", "ret": None, "risk_pct": 0.0, "r": None}
+    ext, reason = None, "15-min close"
+    last = bs[k]
+    for b in bs[k + 1:]:
+        if _nts(b["date"]).time() >= C15_END:
+            break
+        last = b
+        if (b["high"] >= sl) if up else (b["low"] <= sl):
+            ext, reason = sl, "stop-loss"
+            break
+    if ext is None:
+        ext = last["close"]
+    ret = ((entry - ext) if up else (ext - entry)) / entry * 100
+    return {"entry": entry, "sl": sl, "exit": ext, "reason": reason, "ret": ret, "risk_pct": risk, "r": ret / risk}
+
+
 def daily_events(daily, p=None, skip_date=None):
     """From daily candles [{date, open, high, low, close}] find the band days. Needs the previous day for the gap and the pivot.
     Returns [{date, side, gap_pct, prev_close, open, close, pivots, near, ret_open_close}] (ret in the bias direction)."""
@@ -185,7 +225,8 @@ def summarise(rows):
     brk = [r for r in near if r.get("brk")]
     conf = [r for r in brk if r.get("conf")]
     return {"Gap band days": stat(band, "ret_open_close"), "...opened near pivot": stat(near, "ret_open_close"),
-            "...broke pivot early": stat(brk, "ret_after15"), "...15-min candle confirmed": stat(conf, "ret_after15")}
+            "...broke pivot early": stat(brk, "ret_after15"), "...15-min candle confirmed": stat(conf, "ret_after15"),
+            "YOUR RULE: enter at break, stop = day high/low, exit 15-min close": stat([r for r in rows if r.get("tr_ret") is not None], "tr_ret")}
 
 
 class StudyJob:
@@ -246,7 +287,8 @@ class StudyJob:
                 for e in ev:
                     row = {"symbol": sym, "date": str(e["date"]), "side": e["side"], "gap_pct": e["gap_pct"], "open": e["open"], "close": e["close"],
                            "level": e["level"], "pivot": round(e["pivots"][e["level"] or "P"], 2), "near": e["near"], "ret_open_close": round(e["ret_open_close"], 3),
-                           "brk": None, "conf": None, "ret_after15": None, "_ev": e, "_tok": tok}
+                           "brk": None, "conf": None, "ret_after15": None,
+                           "tr_entry": None, "tr_sl": None, "tr_exit": None, "tr_reason": None, "tr_ret": None, "tr_r": None, "_ev": e, "_tok": tok}
                     self.rows.append(row)
                     if e["near"]:
                         todo.append(row)
@@ -265,6 +307,10 @@ class StudyJob:
                     res = analyse_event(e["side"], e["pivots"], e["open"], bars, self.p, bar_secs=60, c15_complete=True)
                     row["brk"], row["conf"] = res["break"], res["confirmed"]
                     row["ret_after15"] = None if day_outcome(e, res) is None else round(day_outcome(e, res), 3)
+                    tr = simulate_trade(e["side"], e["pivots"].get(e["level"]), e["open"], bars, self.p)
+                    if tr:
+                        row.update(tr_entry=round(tr["entry"], 2), tr_sl=round(tr["sl"], 2), tr_exit=round(tr["exit"], 2), tr_reason=tr["reason"],
+                                   tr_ret=None if tr["ret"] is None else round(tr["ret"], 3), tr_r=None if tr["r"] is None else round(tr["r"], 2))
                 except Exception as ex:                      # one odd stock-day must not kill the whole study
                     self.errors += 1
                     self.last_error = f"{row['symbol']} {row['date']}: {type(ex).__name__}: {ex}"
