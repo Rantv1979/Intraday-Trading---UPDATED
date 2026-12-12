@@ -7024,7 +7024,8 @@ def _render_pm_study(kite_mgr, df, now):
             sm = res["summary"]
             lines = []
             for stage, v in sm.items():
-                frm = "open → close" if stage in ("Gap band days", "...opened near pivot") else "15-min close → day close"
+                frm = ("open → close" if stage in ("Gap band days", "...opened near pivot") else
+                       "entry → stop or 15-min close" if stage.startswith("YOUR RULE") else "15-min close → day close")
                 lines.append([stage, f"{v['n']}", f"{v['n_ret']}", (f"{v['win_pct']:.0f}%", "up" if (v["win_pct"] or 0) >= 55 else "dn" if (v["win_pct"] or 100) < 45 else "warn") if v["win_pct"] is not None else "-",
                               (f"{v['avg_ret']:+.2f}%", "up" if v["avg_ret"] > 0 else "dn") if v["avg_ret"] is not None else "-", frm])
             st.markdown(term_panel("Funnel · return in the bias direction (SHORT after a gap-up, LONG after a gap-down)", term_table(
@@ -7043,6 +7044,18 @@ def _render_pm_study(kite_mgr, df, now):
                     st.markdown(term_panel("Near-level days by side and level · open → close in the bias direction", term_table(
                         ["Gap", "Level", ">Days", ">Win %", ">Avg return"], lines2),
                         "groups under ~20 days are noise"), unsafe_allow_html=True)
+                    if "tr_ret" in dfr and dfr["tr_ret"].notna().any():
+                        tr_ = dfr[dfr["tr_ret"].notna()]
+                        lines3 = []
+                        for lab, part in [("All trades", tr_), ("Gap-up SHORT", tr_[tr_["side"] == "UP"]), ("Gap-down LONG", tr_[tr_["side"] == "DOWN"])]:
+                            if len(part):
+                                wr, av, ar = (part["tr_ret"] > 0).mean() * 100, part["tr_ret"].mean(), part["tr_r"].mean()
+                                lines3.append([lab, f"{len(part)}", (f"{wr:.0f}%", "up" if wr >= 55 else "dn" if wr < 45 else "warn"), (f"{av:+.2f}%", "up" if av > 0 else "dn"),
+                                               (f"{av - 0.1:+.2f}%", "up" if av - 0.1 > 0 else "dn"), (f"{ar:+.2f}R", "up" if ar > 0 else "dn"),
+                                               f"{(part['tr_reason'] == 'stop-loss').mean() * 100:.0f}%", f"{part['tr_ret'].median():+.2f}%"])
+                        st.markdown(term_panel("Your rule · enter at the break, stop = day high/low, exit at the 15-min close", term_table(
+                            ["Trades", ">Count", ">Win %", ">Avg", ">Avg after 0.1% cost", ">Avg R", ">Stopped out", ">Median"], lines3),
+                            "1-minute candles: entry at the close of the break candle"), unsafe_allow_html=True)
                     nd = dfr["date"].nunique()
                     st.caption(f"{len(dfr)} gap cases fall on {nd} different days: stocks gapping on the same day mostly move with the market, so independent evidence is closer to the number of days than of cases.")
                 st.dataframe(dfr, hide_index=True, use_container_width=True)
