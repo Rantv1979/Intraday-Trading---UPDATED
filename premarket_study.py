@@ -115,6 +115,7 @@ def analyse_event(side, pivots, day_open, bars, p=None, break_bars=None, bar_sec
     out["break"] = brk is not None
     c = first15(bars)
     out["c15"] = c
+    out["c15_opposite"] = out["c15_beyond_p"] = False        # defaults: no 9:15-9:30 candle (late opening / halted stock)
     if c:
         out["c15_pct"] = (c["close"] / c["open"] - 1) * 100
         out["c15_opposite"] = (c["close"] < c["open"]) if up else (c["close"] > c["open"])
@@ -129,6 +130,8 @@ def analyse_event(side, pivots, day_open, bars, p=None, break_bars=None, bar_sec
         out["verdict"] = "open already past the level"
     elif not out["break"]:
         out["verdict"] = "no pivot break in the first %ds" % p["break_secs"]
+    elif not c:
+        out["verdict"] = "no 9:15-9:30 candles"
     elif not complete:
         out["verdict"] = "pivot broken, 15-min candle forming"
     elif out["c15_opposite"] and out["c15_beyond_p"]:
@@ -258,9 +261,13 @@ class StudyJob:
                 self.done += 1
                 if not bars:
                     continue
-                res = analyse_event(e["side"], e["pivots"], e["open"], bars, self.p, bar_secs=60, c15_complete=True)
-                row["brk"], row["conf"] = res["break"], res["confirmed"]
-                row["ret_after15"] = None if day_outcome(e, res) is None else round(day_outcome(e, res), 3)
+                try:
+                    res = analyse_event(e["side"], e["pivots"], e["open"], bars, self.p, bar_secs=60, c15_complete=True)
+                    row["brk"], row["conf"] = res["break"], res["confirmed"]
+                    row["ret_after15"] = None if day_outcome(e, res) is None else round(day_outcome(e, res), 3)
+                except Exception as ex:                      # one odd stock-day must not kill the whole study
+                    self.errors += 1
+                    self.last_error = f"{row['symbol']} {row['date']}: {type(ex).__name__}: {ex}"
             self.rows = [{k: v for k, v in r.items() if not k.startswith("_")} for r in self.rows]
             self.summary = summarise(self.rows)
             self._save()
