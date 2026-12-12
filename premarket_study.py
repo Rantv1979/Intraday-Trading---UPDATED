@@ -1,7 +1,7 @@
 """Pivot-reversal pattern for stocks that gap 1.25-1.5% at the open (NSE equity open = the 9:08 pre-open equilibrium price).
 
 The pattern, for a stock that gapped UP (mirror image for DOWN):
-  1. the day's open is NEAR yesterday's pivot point  P = (H + L + C) / 3
+  1. the day's open is NEAR one of yesterday's pivot levels (P = (H+L+C)/3, R1-R3, S1-S3)
   2. within the first seconds, price BREAKS the pivot against the gap (a bar closes below P)
   3. it REVERSES from the open: the first 15-minute candle (9:15-9:30) is red and closes below P  -> SHORT bias
      gap DOWN: open near P, a bar closes above P, first 15-minute candle green and closes above P -> LONG bias
@@ -25,7 +25,24 @@ def _nts(x):
 
 def classic_pivots(h, l, c):
     p = (h + l + c) / 3.0
-    return {"P": p, "R1": 2 * p - l, "S1": 2 * p - h, "R2": p + (h - l), "S2": p - (h - l)}
+    return {"P": p, "R1": 2 * p - l, "S1": 2 * p - h, "R2": p + (h - l), "S2": p - (h - l),
+            "R3": h + 2 * (p - l), "S3": l - 2 * (h - p)}
+
+
+LEVELS = ("S3", "S2", "S1", "P", "R1", "R2", "R3")
+
+
+def pick_level(pivots, open_px, side, near_pct):
+    """The pivot LEVEL (P, R1-R3, S1-S3) the day opened nearest to, within near_pct. Returns (name, value, open_beyond) or (None, None, False).
+    A level on the gap's own side of the open (gap-up: at/below the open; gap-down: at/above) can still be broken against the gap, so those win;
+    otherwise the nearest level that is already past the open is returned with open_beyond=True."""
+    near = [(abs(open_px - pivots[k]) / pivots[k] * 100, k) for k in LEVELS if k in pivots and pivots[k] > 0
+            and abs(open_px - pivots[k]) / pivots[k] * 100 <= near_pct]
+    if not near:
+        return None, None, False
+    ok = [(d, k) for d, k in near if (pivots[k] <= open_px if side == "UP" else pivots[k] >= open_px)]
+    d, k = min(ok or near)
+    return k, pivots[k], not ok
 
 
 def gap_side(gap_pct, lo, hi):
@@ -69,12 +86,18 @@ def analyse_event(side, pivots, day_open, bars, p=None, break_bars=None, bar_sec
     """Judge one stock-day against the pattern. `bars` = 1-minute candles from 9:15 (for the 15-minute candle); `break_bars` = optional
     finer bars (30 s from live ticks) used only for the pivot break. Returns a dict with per-step results and a `verdict`."""
     p = {**DEFAULTS, **(p or {})}
-    P = pivots["P"]
     up = side == "UP"
-    out = {"side": side, "pivot": P, "open": day_open, "open_vs_p_pct": (day_open / P - 1) * 100, "bias": "SHORT" if up else "LONG"}
-    out["near"] = abs(day_open - P) / P * 100 <= p["near_pct"]
-    # open must still be on the gap's side of the pivot, otherwise there is no pivot left to break
-    out["open_beyond"] = (day_open < P) if up else (day_open > P)
+    name, P, beyond = pick_level(pivots, day_open, side, p["near_pct"])
+    out = {"side": side, "level": name, "open": day_open, "bias": "SHORT" if up else "LONG"}
+    out["near"] = name is not None
+    if P is None:                                   # nothing near: report distance to the closest level for the table
+        k = min(LEVELS, key=lambda x: abs(day_open - pivots[x]))
+        P = pivots[k]
+        out["nearest"] = k
+    out["pivot"] = P
+    out["open_vs_p_pct"] = (day_open / P - 1) * 100
+    # the open must still be on the gap's side of the level, otherwise there is no level left to break
+    out["open_beyond"] = beyond
     src = break_bars if break_bars else bars
     secs = 30 if break_bars else bar_secs
     n_first = max(1, int(p["break_secs"] // secs))
@@ -101,9 +124,9 @@ def analyse_event(side, pivots, day_open, bars, p=None, break_bars=None, bar_sec
     if not bars and not break_bars:
         out["verdict"] = "waiting for 9:15"
     elif not out["near"]:
-        out["verdict"] = "open not near pivot"
+        out["verdict"] = "open not near a pivot level"
     elif out["open_beyond"]:
-        out["verdict"] = "open already past the pivot"
+        out["verdict"] = "open already past the level"
     elif not out["break"]:
         out["verdict"] = "no pivot break in the first %ds" % p["break_secs"]
     elif not complete:
@@ -133,7 +156,8 @@ def daily_events(daily, p=None, skip_date=None):
         piv = classic_pivots(pv["high"], pv["low"], pv["close"])
         direction = -1 if side == "UP" else 1
         ev.append({"date": _nts(d["date"]).date(), "side": side, "gap_pct": round(gap, 2), "prev_close": pv["close"], "open": d["open"],
-                   "close": d["close"], "pivots": piv, "near": abs(d["open"] - piv["P"]) / piv["P"] * 100 <= p["near_pct"],
+                   "close": d["close"], "pivots": piv, "near": pick_level(piv, d["open"], side, p["near_pct"])[0] is not None,
+                   "level": pick_level(piv, d["open"], side, p["near_pct"])[0],
                    "ret_open_close": direction * (d["close"] / d["open"] - 1) * 100})
     return ev
 
@@ -218,7 +242,7 @@ class StudyJob:
                 ev = daily_events(data, self.p, skip_date=self.today)
                 for e in ev:
                     row = {"symbol": sym, "date": str(e["date"]), "side": e["side"], "gap_pct": e["gap_pct"], "open": e["open"], "close": e["close"],
-                           "pivot": round(e["pivots"]["P"], 2), "near": e["near"], "ret_open_close": round(e["ret_open_close"], 3),
+                           "level": e["level"], "pivot": round(e["pivots"][e["level"] or "P"], 2), "near": e["near"], "ret_open_close": round(e["ret_open_close"], 3),
                            "brk": None, "conf": None, "ret_after15": None, "_ev": e, "_tok": tok}
                     self.rows.append(row)
                     if e["near"]:
