@@ -50,6 +50,7 @@ try:
 except Exception:                 # the app still runs without it
     js = None
 import io as _io
+import premarket_log as pml  # forward paper log of the gap rules
 import premarket_study as pms  # pivot-reversal check + 30-day study for the pre-market gap stocks
 import premarket as pmk       # NSE pre-open (SECURITIES IN F&O) movers
 import live_feed as lf        # background Kite quote poller (read-only) behind the Live Market tab
@@ -7050,6 +7051,94 @@ def _render_pm_study(kite_mgr, df, now):
         st.fragment(run_every=2 if (job and job.alive()) else None)(body)()
 
 
+def _pm_fo_symbols():
+    """F&O stock list = the symbols of the current or latest saved NSE pre-open snapshot."""
+    snap = st.session_state.get("pm_snap")
+    if snap and snap.get("df") is not None and len(snap["df"]):
+        return sorted(set(snap["df"]["symbol"]))
+    for day in reversed(pmk.saved_days(_DATA_DIR)):
+        d0, _m = pmk.load_snapshot(_DATA_DIR, day)
+        if d0 is not None and len(d0):
+            return sorted(set(d0["symbol"]))
+    return []
+
+
+def _pm_log_finish(job, now):
+    """Job done: keep only completed days (today only after 15:35) and add them to the paper log once."""
+    ss = st.session_state
+    if ss.get("pm_log_done") is job or not job.finished or job.stage == "failed":
+        return 0
+    ss["pm_log_done"] = job
+    limit = str(now.date()) if now.time() >= dt_time(15, 35) else str(now.date() - timedelta(days=1))
+    rows = [r for r in job.rows if str(r["date"]) <= limit]
+    added = pml.append_rows(_DATA_DIR, rows, now.date())
+    ss["pm_log_msg"] = f"{now:%H:%M} · {added} new gap cases added to the log" + (f" · {job.errors} candle errors" if job.errors else "")
+    return added
+
+
+def _render_pm_paper_log(kite_mgr, now):
+    with st.expander("📒 Paper rule log · which rule really works, tracked forward day by day", expanded=False):
+        st.caption("Rules are frozen as of 12 Dec 2026, so every day from " + pml.FORWARD_FROM + " is genuine out-of-sample evidence. After 15:35 IST on a trading day, with the app open "
+                   "and Kite logged in, the day's gap cases are added automatically (or press the button). Nothing here places an order: it only records what each rule WOULD have returned "
+                   "(buy/sell at the day's open, exit at the close; rule C is measured after the first 15-minute candle). Return after a 0.1% cost is shown too.")
+        authed = kite_mgr.is_authenticated and kite_mgr.kite is not None
+        ss = st.session_state
+        job = ss.get("pm_logjob")
+        busy = bool(job and job.alive())
+        due = (authed and not busy and now.weekday() < 5 and now.time() >= dt_time(15, 35)
+               and str(now.date()) not in pml.logged_dates(_DATA_DIR) and time.time() - ss.get("pm_log_try", 0) > 1800)
+        go = st.button("Update the log now", key="pml_go", disabled=busy or not authed)
+        if (go or due) and authed and not busy:
+            ss["pm_log_try"] = time.time()
+            end = now.date() + timedelta(days=1) if now.time() >= dt_time(15, 35) else now.date()
+            fo = _pm_fo_symbols()
+            if not fo:
+                st.warning("The F&O stock list comes from a saved pre-open snapshot: open this tab once after 9:08 IST (or upload the NSE CSV) so a snapshot exists, then update the log.")
+            else:
+                job = pms.StudyJob(kite_mgr.kite, fo, lambda sy: kite_mgr.get_instrument_token(sy), end,
+                                   {"lo": 1.25, "hi": 1.5, "near_pct": 0.25, "break_secs": 60, "break_on": "close"}, folder=os.path.join(_DATA_DIR, "paperlog_tmp"), days_back=8)
+                kite_mgr.get_instrument_token(fo[0])                    # load the instrument list here, not inside the thread
+                ss["pm_logjob"] = job
+                job.start()
+                busy = True
+        if not authed:
+            st.info("Log in to Kite Connect to update the log.")
+
+        def body():
+            j = st.session_state.get("pm_logjob")
+            if j is not None and j.alive():
+                st.progress(min(1.0, j.done / j.total) if j.total else 0.0, text=f"{j.stage}: {j.done} / {j.total}")
+            elif j is not None:
+                _pm_log_finish(j, now_indian())
+            if st.session_state.get("pm_log_msg"):
+                st.caption(st.session_state["pm_log_msg"])
+            df_log = pml.load(_DATA_DIR)
+            sb = pml.scoreboard(df_log)
+            if not sb:
+                st.caption("Nothing logged yet.")
+                return
+            lines = []
+            for r_ in sb:
+                if r_["trades"] == 0:
+                    lines.append([r_["rule"], r_["period"], f"{r_['days']}", "0", "-", "-", "-"])
+                    continue
+                lines.append([r_["rule"], r_["period"], f"{r_['days']}", f"{r_['trades']}",
+                              (f"{r_['win']:.0f}%", "up" if r_["win"] >= 55 else "dn" if r_["win"] < 45 else "warn"),
+                              (f"{r_['avg']:+.2f}%", "up" if r_["avg"] > 0 else "dn"), (f"{r_['avg_net']:+.2f}%", "up" if r_["avg_net"] > 0 else "dn")])
+            st.markdown(term_panel("Scoreboard · average return per trade", term_table(
+                ["Rule", "Period", ">Days", ">Trades", ">Win %", ">Avg", ">Avg after cost"], lines),
+                f"{len(df_log)} cases logged"), unsafe_allow_html=True)
+            fwd = [r_ for r_ in sb if r_["period"] == "forward"]
+            if not fwd or max(r_["days"] for r_ in fwd) < 40:
+                st.caption("Forward evidence is still thin (needs about 40+ trading days and 80+ trades for a rule). Until then the 'before rules were frozen' rows are the same history the rules were picked from, so they flatter the candidate rule.")
+            st.download_button("Download the log (CSV)", df_log.to_csv(index=False).encode(), file_name="premarket_paper_log.csv", mime="text/csv", key="pml_dl")
+            with st.container():
+                for name, (desc, _t) in pml.RULES.items():
+                    st.caption(f"{name}: {desc}")
+
+        st.fragment(run_every=3 if busy else None)(body)()
+
+
 def _render_premarket(kite_mgr):
     st.markdown(OC_CSS, unsafe_allow_html=True)
     ss, now = st.session_state, now_indian()
@@ -7171,6 +7260,7 @@ def _render_premarket(kite_mgr):
                                              "pchange": "Gap %", "qty": "Final qty", "turnover": "Turnover (NSE)"}), hide_index=True, use_container_width=True)
     _render_pm_pivot_check(kite_mgr, up, down, now, snap.get("day"))
     _render_pm_study(kite_mgr, df, now)
+    _render_pm_paper_log(kite_mgr, now)
     st.caption("A gap is only a filter for what to watch. Nothing here places an order, and the 1.25–1.5% band has not been back-tested. "
                "Check the Signals tab / chart before using a name.")
 
